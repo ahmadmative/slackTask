@@ -1,0 +1,10 @@
+# Generated output
+x_numbers.csv
+x_numbers.xlsx
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
