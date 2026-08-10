@@ -1,0 +1,2 @@
+# Optional: only needed for .xlsx (Excel) output. CSV works with the stdlib alone.
+openpyxl>=3.1
