@@ -49,6 +49,15 @@ PAGE_LIMIT = 200
 OUTPUT_CSV = "x_numbers.csv"
 X_REACTION_NAME = "x"
 
+
+def log(msg):
+    """Print a live progress/status line to stderr (flushed immediately).
+
+    Progress goes to stderr so it never mixes into the stdout results (the
+    numbered list of numbers) that a caller might pipe or capture.
+    """
+    print(msg, file=sys.stderr, flush=True)
+
 # Regex catching phone-number-like sequences. This matches common US-style
 # formats such as +1 (555) 123-4567, 555-123-4567, 5551234567, as well as
 # generic runs of >= 7 digits (allowing spaces, dots, dashes and parentheses as
@@ -119,11 +128,7 @@ def slack_get(method, token, params):
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
                 retry_after = int(exc.headers.get("Retry-After", "1") or "1")
-                sys.stderr.write(
-                    "Rate limited (HTTP 429); sleeping {0}s...\n".format(
-                        retry_after
-                    )
-                )
+                log("Rate limited by Slack, waiting {0}s...".format(retry_after))
                 time.sleep(retry_after)
                 continue
             raise
@@ -148,12 +153,18 @@ def slack_get(method, token, params):
 def iter_history(token, channel_id):
     """Yield all top-level messages in the channel, following pagination."""
     cursor = None
+    page = 0
+    total = 0
     while True:
         params = {"channel": channel_id, "limit": PAGE_LIMIT}
         if cursor:
             params["cursor"] = cursor
         data = slack_get("conversations.history", token, params)
-        for message in data.get("messages", []):
+        page += 1
+        messages = data.get("messages", [])
+        total += len(messages)
+        log("Fetched page {0} - {1} messages so far".format(page, total))
+        for message in messages:
             yield message
         cursor = data.get("response_metadata", {}).get("next_cursor", "")
         if not cursor:
@@ -226,14 +237,20 @@ def collect_flagged_messages(token, channel_id):
             if parent_ts:
                 threads_to_fetch.append(parent_ts)
 
-    for thread_ts in threads_to_fetch:
+    total_threads = len(threads_to_fetch)
+    log("Fetching thread replies for {0} threads...".format(total_threads))
+    for index, thread_ts in enumerate(threads_to_fetch, start=1):
         for message in iter_replies(token, channel_id, thread_ts):
             ts = message.get("ts")
             if ts and ts not in seen_ts:
                 seen_ts.add(ts)
                 if has_x_reaction(message):
                     flagged.append(message)
+        if index % 10 == 0 or index == total_threads:
+            log("  ...scanned {0}/{1} threads".format(index, total_threads))
 
+    log("Scanned {0} messages total.".format(len(seen_ts)))
+    log("Found {0} messages with an :x: reaction.".format(len(flagged)))
     return flagged
 
 
@@ -249,6 +266,8 @@ def main():
         return 1
 
     channel_id = os.environ.get("SLACK_CHANNEL_ID", DEFAULT_CHANNEL_ID)
+
+    log("Connecting to Slack, channel {0}...".format(channel_id))
 
     try:
         flagged = collect_flagged_messages(token, channel_id)
@@ -277,6 +296,9 @@ def main():
                 }
             )
 
+    log("Extracted {0} numbers from flagged messages.".format(len(rows)))
+    log("Writing results to {0}...".format(OUTPUT_CSV))
+
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(
             fh,
@@ -290,6 +312,8 @@ def main():
         )
         writer.writeheader()
         writer.writerows(rows)
+
+    log("Done! Wrote {0} numbers to {1}".format(len(rows), OUTPUT_CSV))
 
     # Print a plain numbered list of the found numbers plus a summary.
     print("DNC numbers flagged with :x: in channel {0}:".format(channel_id))
