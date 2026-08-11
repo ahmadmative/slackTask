@@ -35,6 +35,7 @@ Slack app setup (one-time)
 Only the Python standard library is used, so there is nothing to pip install.
 """
 
+import collections
 import csv
 import json
 import os
@@ -52,6 +53,7 @@ SLACK_API_BASE = "https://slack.com/api"
 PAGE_LIMIT = 200
 OUTPUT_CSV = "x_numbers.csv"
 X_REACTION_NAME = "x"
+CHECK_REACTION_NAME = "white_check_mark"
 
 
 def env_flag_enabled(name):
@@ -206,6 +208,16 @@ def iter_replies(token, channel_id, thread_ts):
             break
 
 
+def reaction_names(message):
+    """Return the set of distinct reaction emoji names on a message."""
+    names = set()
+    for reaction in message.get("reactions", []) or []:
+        name = reaction.get("name")
+        if name is not None:
+            names.add(name)
+    return names
+
+
 def has_x_reaction(message):
     """Return True if the message has an :x: reaction."""
     for reaction in message.get("reactions", []) or []:
@@ -238,13 +250,20 @@ def collect_flagged_messages(token, channel_id, include_threads=False):
     seen_ts = set()
     flagged = []
     threads_to_fetch = []
+    # Diagnostic tallies (informational only; do not affect flagging).
+    reaction_message_counts = collections.Counter()
+    x_with_check_overlap = 0
 
     for message in iter_history(token, channel_id):
         ts = message.get("ts")
         if ts and ts not in seen_ts:
             seen_ts.add(ts)
-            if has_x_reaction(message):
+            names = reaction_names(message)
+            reaction_message_counts.update(names)
+            if X_REACTION_NAME in names:
                 flagged.append(message)
+                if CHECK_REACTION_NAME in names:
+                    x_with_check_overlap += 1
         if include_threads:
             # Queue threads (parent messages that have replies).
             reply_count = message.get("reply_count", 0)
@@ -262,8 +281,12 @@ def collect_flagged_messages(token, channel_id, include_threads=False):
                 ts = message.get("ts")
                 if ts and ts not in seen_ts:
                     seen_ts.add(ts)
-                    if has_x_reaction(message):
+                    names = reaction_names(message)
+                    reaction_message_counts.update(names)
+                    if X_REACTION_NAME in names:
                         flagged.append(message)
+                        if CHECK_REACTION_NAME in names:
+                            x_with_check_overlap += 1
             if index % 10 == 0 or index == total_threads:
                 log("  ...scanned {0}/{1} threads".format(index, total_threads))
     else:
@@ -271,6 +294,24 @@ def collect_flagged_messages(token, channel_id, include_threads=False):
 
     log("Scanned {0} messages total.".format(len(seen_ts)))
     log("Found {0} messages with an :x: reaction.".format(len(flagged)))
+    log(
+        "  ...of those, {0} also carried a :{1}: reaction.".format(
+            x_with_check_overlap, CHECK_REACTION_NAME
+        )
+    )
+
+    # Informational: how many messages carry each distinct reaction emoji.
+    log(
+        "Reaction breakdown (across {0} scanned messages):".format(len(seen_ts))
+    )
+    if reaction_message_counts:
+        for name, count in sorted(
+            reaction_message_counts.items(), key=lambda item: (-item[1], item[0])
+        ):
+            log("    {0}: {1} messages".format(name, count))
+    else:
+        log("    (no reactions found)")
+
     return flagged
 
 
