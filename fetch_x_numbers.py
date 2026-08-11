@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Fetch DNC (Do Not Call) numbers from a Slack channel.
 
-This script scans a Slack channel's message history (including thread replies)
-and collects every message that has an ``:x:`` reaction. From each of those
-messages it extracts phone-number-like sequences and writes them to
-``x_numbers.csv``. The idea: teammates react with :x: to a message containing a
-number to flag it as "Do Not Call", and this script gathers all of them.
+This script scans a Slack channel's message history and collects every message
+that has an ``:x:`` reaction. From each of those messages it extracts
+phone-number-like sequences and writes them to ``x_numbers.csv``. The idea:
+teammates react with :x: to a message containing a number to flag it as "Do Not
+Call", and this script gathers all of them.
+
+By default only top-level channel messages are scanned; thread replies are
+skipped for speed. Set the ``INCLUDE_THREADS`` env var to ``1`` (or ``true`` /
+``yes`` / ``on``) to also scan thread replies via conversations.replies.
 
 --------------------------------------------------------------------------------
 Slack app setup (one-time)
@@ -48,6 +52,16 @@ SLACK_API_BASE = "https://slack.com/api"
 PAGE_LIMIT = 200
 OUTPUT_CSV = "x_numbers.csv"
 X_REACTION_NAME = "x"
+
+
+def env_flag_enabled(name):
+    """Return True if the named env var holds an "on" value.
+
+    Treats "1", "true", "yes", "on" (case-insensitive) as enabled; anything
+    else, including unset, is disabled.
+    """
+    value = os.environ.get(name, "").strip().lower()
+    return value in ("1", "true", "yes", "on")
 
 
 def log(msg):
@@ -213,11 +227,13 @@ def extract_numbers(text):
     return matches
 
 
-def collect_flagged_messages(token, channel_id):
+def collect_flagged_messages(token, channel_id, include_threads=False):
     """Return a de-duplicated list of messages (by ts) that have an :x: reaction.
 
-    Also descends into threads: any message advertising thread replies is
-    expanded via conversations.replies so numbers inside threads are captured.
+    By default only the top-level messages from conversations.history are
+    scanned. When ``include_threads`` is True, any message advertising thread
+    replies is also expanded via conversations.replies so numbers inside threads
+    are captured.
     """
     seen_ts = set()
     flagged = []
@@ -229,25 +245,29 @@ def collect_flagged_messages(token, channel_id):
             seen_ts.add(ts)
             if has_x_reaction(message):
                 flagged.append(message)
-        # Queue threads (parent messages that have replies).
-        reply_count = message.get("reply_count", 0)
-        thread_ts = message.get("thread_ts")
-        if reply_count or (thread_ts and thread_ts == ts):
-            parent_ts = thread_ts or ts
-            if parent_ts:
-                threads_to_fetch.append(parent_ts)
+        if include_threads:
+            # Queue threads (parent messages that have replies).
+            reply_count = message.get("reply_count", 0)
+            thread_ts = message.get("thread_ts")
+            if reply_count or (thread_ts and thread_ts == ts):
+                parent_ts = thread_ts or ts
+                if parent_ts:
+                    threads_to_fetch.append(parent_ts)
 
-    total_threads = len(threads_to_fetch)
-    log("Fetching thread replies for {0} threads...".format(total_threads))
-    for index, thread_ts in enumerate(threads_to_fetch, start=1):
-        for message in iter_replies(token, channel_id, thread_ts):
-            ts = message.get("ts")
-            if ts and ts not in seen_ts:
-                seen_ts.add(ts)
-                if has_x_reaction(message):
-                    flagged.append(message)
-        if index % 10 == 0 or index == total_threads:
-            log("  ...scanned {0}/{1} threads".format(index, total_threads))
+    if include_threads:
+        total_threads = len(threads_to_fetch)
+        log("Fetching thread replies for {0} threads...".format(total_threads))
+        for index, thread_ts in enumerate(threads_to_fetch, start=1):
+            for message in iter_replies(token, channel_id, thread_ts):
+                ts = message.get("ts")
+                if ts and ts not in seen_ts:
+                    seen_ts.add(ts)
+                    if has_x_reaction(message):
+                        flagged.append(message)
+            if index % 10 == 0 or index == total_threads:
+                log("  ...scanned {0}/{1} threads".format(index, total_threads))
+    else:
+        log("Skipping thread replies (set INCLUDE_THREADS=1 to include them).")
 
     log("Scanned {0} messages total.".format(len(seen_ts)))
     log("Found {0} messages with an :x: reaction.".format(len(flagged)))
@@ -266,11 +286,12 @@ def main():
         return 1
 
     channel_id = os.environ.get("SLACK_CHANNEL_ID", DEFAULT_CHANNEL_ID)
+    include_threads = env_flag_enabled("INCLUDE_THREADS")
 
     log("Connecting to Slack, channel {0}...".format(channel_id))
 
     try:
-        flagged = collect_flagged_messages(token, channel_id)
+        flagged = collect_flagged_messages(token, channel_id, include_threads)
     except SlackError as exc:
         sys.stderr.write(exc.message + "\n")
         return 1
