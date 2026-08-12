@@ -37,6 +37,7 @@ Only the Python standard library is used, so there is nothing to pip install.
 
 import collections
 import csv
+import datetime
 import json
 import os
 import re
@@ -73,6 +74,121 @@ def log(msg):
     numbered list of numbers) that a caller might pipe or capture.
     """
     print(msg, file=sys.stderr, flush=True)
+
+
+class DateRangeError(Exception):
+    """Raised when a date-range env var (SINCE/UNTIL/RECENT_DAYS) is invalid."""
+
+
+def _local_midnight_epoch(day):
+    """Return the Unix epoch (float, UTC seconds) for local 00:00:00 on ``day``.
+
+    ``day`` is a ``datetime.date``. ``time.mktime`` interprets the struct_time
+    in the machine's local timezone; tm_isdst=-1 lets it resolve DST itself.
+    """
+    struct = time.struct_time(
+        (day.year, day.month, day.day, 0, 0, 0, 0, 0, -1)
+    )
+    return time.mktime(struct)
+
+
+def _local_end_of_day_epoch(day):
+    """Return the Unix epoch for the last instant (23:59:59.999) of local ``day``.
+
+    Computed as local midnight of the following day minus 1ms, which stays
+    correct across DST transitions where a day is 23 or 25 hours long.
+    """
+    next_day = day + datetime.timedelta(days=1)
+    return _local_midnight_epoch(next_day) - 0.001
+
+
+def _parse_local_date(value, var_name):
+    """Parse a ``YYYY-MM-DD`` string into a date, raising DateRangeError."""
+    try:
+        return datetime.datetime.strptime(value.strip(), "%Y-%m-%d").date()
+    except ValueError:
+        raise DateRangeError(
+            "Invalid {0} value {1!r}. Expected a date in YYYY-MM-DD "
+            "format (e.g. 2026-08-11).".format(var_name, value)
+        )
+
+
+def resolve_date_range():
+    """Resolve the optional date filter from env vars.
+
+    Returns a tuple ``(oldest, latest, since_label, until_label, active)``:
+
+    * ``oldest`` / ``latest`` are Unix epoch floats (inclusive bounds) or None.
+    * ``since_label`` / ``until_label`` are ``YYYY-MM-DD`` strings (or None when
+      no filter is active) used for logging and the output filename.
+    * ``active`` is True when any date filter applies.
+
+    Precedence: if SINCE or UNTIL is set, use those (SINCE alone = from that
+    date through now; UNTIL alone = from the beginning through that date).
+    Otherwise if RECENT_DAYS is set, use it (last N calendar days including
+    today, local time). Otherwise no filter (full history).
+    """
+    since_raw = os.environ.get("SINCE", "").strip()
+    until_raw = os.environ.get("UNTIL", "").strip()
+    recent_raw = os.environ.get("RECENT_DAYS", "").strip()
+
+    if since_raw or until_raw:
+        oldest = None
+        latest = None
+        since_label = None
+        until_label = None
+        if since_raw:
+            since_date = _parse_local_date(since_raw, "SINCE")
+            oldest = _local_midnight_epoch(since_date)
+            since_label = since_date.isoformat()
+        if until_raw:
+            until_date = _parse_local_date(until_raw, "UNTIL")
+            latest = _local_end_of_day_epoch(until_date)
+            until_label = until_date.isoformat()
+        # Fill in labels for open-ended sides so the filename/log are complete.
+        if since_label is None:
+            since_label = "beginning"
+        if until_label is None:
+            until_label = datetime.date.today().isoformat()
+        return oldest, latest, since_label, until_label, True
+
+    if recent_raw:
+        try:
+            days = int(recent_raw)
+        except ValueError:
+            raise DateRangeError(
+                "Invalid RECENT_DAYS value {0!r}. Expected a positive integer "
+                "(e.g. 2 for yesterday + today).".format(recent_raw)
+            )
+        if days < 1:
+            raise DateRangeError(
+                "Invalid RECENT_DAYS value {0!r}. Expected a positive integer "
+                ">= 1.".format(recent_raw)
+            )
+        today = datetime.date.today()
+        start_date = today - datetime.timedelta(days=days - 1)
+        oldest = _local_midnight_epoch(start_date)
+        # Upper bound is "now" (open-ended); label it as today for the filename.
+        return oldest, None, start_date.isoformat(), today.isoformat(), True
+
+    return None, None, None, None, False
+
+
+def ts_in_range(ts, oldest, latest):
+    """Return True if the message ``ts`` falls within [oldest, latest].
+
+    Bounds that are None are treated as open. A ts that cannot be parsed as a
+    float is treated as out of range (excluded).
+    """
+    try:
+        value = float(ts)
+    except (TypeError, ValueError):
+        return False
+    if oldest is not None and value < oldest:
+        return False
+    if latest is not None and value > latest:
+        return False
+    return True
 
 # Regex catching phone-number-like sequences. This matches common US-style
 # formats such as +1 (555) 123-4567, 555-123-4567, 5551234567, as well as
@@ -166,13 +282,24 @@ def slack_get(method, token, params):
     raise SlackError("ratelimited", "Exceeded retry attempts due to rate limiting.")
 
 
-def iter_history(token, channel_id):
-    """Yield all top-level messages in the channel, following pagination."""
+def iter_history(token, channel_id, oldest=None, latest=None):
+    """Yield all top-level messages in the channel, following pagination.
+
+    When ``oldest`` and/or ``latest`` (Unix epoch floats) are provided they are
+    passed to the Slack API to limit the fetched window; ``inclusive=true`` is
+    set so messages at the exact boundary timestamps are included.
+    """
     cursor = None
     page = 0
     total = 0
     while True:
         params = {"channel": channel_id, "limit": PAGE_LIMIT}
+        if oldest is not None:
+            params["oldest"] = "{0:.6f}".format(oldest)
+        if latest is not None:
+            params["latest"] = "{0:.6f}".format(latest)
+        if oldest is not None or latest is not None:
+            params["inclusive"] = "true"
         if cursor:
             params["cursor"] = cursor
         data = slack_get("conversations.history", token, params)
@@ -239,13 +366,20 @@ def extract_numbers(text):
     return matches
 
 
-def collect_flagged_messages(token, channel_id, include_threads=False):
+def collect_flagged_messages(
+    token, channel_id, include_threads=False, oldest=None, latest=None
+):
     """Return a de-duplicated list of messages (by ts) that have an :x: reaction.
 
     By default only the top-level messages from conversations.history are
     scanned. When ``include_threads`` is True, any message advertising thread
     replies is also expanded via conversations.replies so numbers inside threads
     are captured.
+
+    When ``oldest`` and/or ``latest`` (Unix epoch floats) are provided, messages
+    whose ts falls outside the inclusive ``[oldest, latest]`` window are dropped
+    *before* the :x: reaction check. This is an in-code safety filter that keeps
+    results exact even if the Slack API bounds are loose.
     """
     seen_ts = set()
     flagged = []
@@ -254,9 +388,9 @@ def collect_flagged_messages(token, channel_id, include_threads=False):
     reaction_message_counts = collections.Counter()
     x_with_check_overlap = 0
 
-    for message in iter_history(token, channel_id):
+    for message in iter_history(token, channel_id, oldest, latest):
         ts = message.get("ts")
-        if ts and ts not in seen_ts:
+        if ts and ts not in seen_ts and ts_in_range(ts, oldest, latest):
             seen_ts.add(ts)
             names = reaction_names(message)
             reaction_message_counts.update(names)
@@ -270,7 +404,7 @@ def collect_flagged_messages(token, channel_id, include_threads=False):
             thread_ts = message.get("thread_ts")
             if reply_count or (thread_ts and thread_ts == ts):
                 parent_ts = thread_ts or ts
-                if parent_ts:
+                if parent_ts and ts_in_range(parent_ts, oldest, latest):
                     threads_to_fetch.append(parent_ts)
 
     if include_threads:
@@ -279,7 +413,7 @@ def collect_flagged_messages(token, channel_id, include_threads=False):
         for index, thread_ts in enumerate(threads_to_fetch, start=1):
             for message in iter_replies(token, channel_id, thread_ts):
                 ts = message.get("ts")
-                if ts and ts not in seen_ts:
+                if ts and ts not in seen_ts and ts_in_range(ts, oldest, latest):
                     seen_ts.add(ts)
                     names = reaction_names(message)
                     reaction_message_counts.update(names)
@@ -329,10 +463,45 @@ def main():
     channel_id = os.environ.get("SLACK_CHANNEL_ID", DEFAULT_CHANNEL_ID)
     include_threads = env_flag_enabled("INCLUDE_THREADS")
 
+    try:
+        oldest, latest, since_label, until_label, date_filter_active = (
+            resolve_date_range()
+        )
+    except DateRangeError as exc:
+        sys.stderr.write("Error: {0}\n".format(exc))
+        return 1
+
+    # Resolve the output filename. An explicit OUTPUT_FILE always wins; otherwise
+    # a date-filtered run gets a dated filename so it never clobbers the
+    # full-history x_numbers.csv.
+    output_file = os.environ.get("OUTPUT_FILE", "").strip()
+    if not output_file:
+        if date_filter_active:
+            output_file = "x_numbers_{0}_to_{1}.csv".format(
+                since_label, until_label
+            )
+        else:
+            output_file = OUTPUT_CSV
+
     log("Connecting to Slack, channel {0}...".format(channel_id))
 
+    if date_filter_active:
+        start_disp = (
+            "the beginning" if oldest is None
+            else "{0} 00:00".format(since_label)
+        )
+        log(
+            "Filtering to messages from {0} through {1} 23:59 (local time).".format(
+                start_disp, until_label
+            )
+        )
+    else:
+        log("No date filter (scanning full channel history).")
+
     try:
-        flagged = collect_flagged_messages(token, channel_id, include_threads)
+        flagged = collect_flagged_messages(
+            token, channel_id, include_threads, oldest, latest
+        )
     except SlackError as exc:
         sys.stderr.write(exc.message + "\n")
         return 1
@@ -359,9 +528,9 @@ def main():
             )
 
     log("Extracted {0} numbers from flagged messages.".format(len(rows)))
-    log("Writing results to {0}...".format(OUTPUT_CSV))
+    log("Writing results to {0}...".format(output_file))
 
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as fh:
+    with open(output_file, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(
             fh,
             fieldnames=[
@@ -375,7 +544,7 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
 
-    log("Done! Wrote {0} numbers to {1}".format(len(rows), OUTPUT_CSV))
+    log("Done! Wrote {0} numbers to {1}".format(len(rows), output_file))
 
     # Print a plain numbered list of the found numbers plus a summary.
     print("DNC numbers flagged with :x: in channel {0}:".format(channel_id))
@@ -387,7 +556,7 @@ def main():
 
     print(
         "\nSummary: {0} number(s) across {1} flagged message(s). "
-        "Written to {2}.".format(len(rows), len(flagged), OUTPUT_CSV)
+        "Written to {2}.".format(len(rows), len(flagged), output_file)
     )
     return 0
 

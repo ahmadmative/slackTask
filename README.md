@@ -16,6 +16,37 @@ are skipped for speed. To also scan thread replies, set `INCLUDE_THREADS=1`
 The script uses **only the Python standard library** — there is nothing to
 `pip install`.
 
+## Filtering by date
+
+By default the script scans the channel's full history. You can restrict the
+results to specific calendar days using these optional environment variables
+(all dates/times are interpreted in your **machine's local timezone**):
+
+- `RECENT_DAYS=N` — include messages from the last `N` calendar days,
+  **including today**. `RECENT_DAYS=1` is today only; `RECENT_DAYS=2` is
+  yesterday + today. For example, to get **yesterday and today**:
+
+      RECENT_DAYS=2 python3 fetch_x_numbers.py
+
+- `SINCE=YYYY-MM-DD` — include messages from 00:00 local on that date onward.
+  Used alone, it runs from that date **through now**.
+- `UNTIL=YYYY-MM-DD` — include messages through 23:59:59.999 local on that date.
+  Used alone, it runs from the **beginning** of the channel through that date.
+
+  Combine them for an explicit window:
+
+      SINCE=2026-08-01 UNTIL=2026-08-07 python3 fetch_x_numbers.py
+
+**Precedence:** if `SINCE` or `UNTIL` is set, those are used; otherwise
+`RECENT_DAYS` is used if set; otherwise there is no date filter (full history,
+the default behaviour is unchanged). An invalid date or `RECENT_DAYS` value
+prints an error and exits non-zero.
+
+**Output filename:** when a date filter is active the results are written to a
+dated file like `x_numbers_2026-08-11_to_2026-08-12.csv` (using the resolved
+start/end dates) so the full-history `x_numbers.csv` is never overwritten. Set
+`OUTPUT_FILE=some_name.csv` to choose the filename explicitly in any case.
+
 ## Setup & Usage
 
 1. **Create a Slack app.** Go to <https://api.slack.com/apps> and click
