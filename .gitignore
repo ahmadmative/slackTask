@@ -1,0 +1,12 @@
+# Output produced by fetch_x_numbers.py
+x_numbers.csv
+
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+.venv/
+venv/
